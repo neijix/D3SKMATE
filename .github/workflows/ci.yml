@@ -21,7 +21,8 @@ on:
         default: '["ubuntu-latest"]'
 
 concurrency:
-  group: ci-${{ inputs.ref }}
+  # Per commit and runner list: a run for another OS never cancels this one, a repeat of the same one does.
+  group: ci-${{ inputs.ref }}-${{ inputs.os }}
   cancel-in-progress: true
 
 jobs:
