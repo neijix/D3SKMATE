@@ -1,0 +1,398 @@
+# Builds, signs and publishes the app's release packages. The private source is checked out with a read-only
+# deploy key at a release tag on its default branch; the log stays quiet (one ok/FAIL line per gate step).
+#   gh workflow run release.yml -f ref=v<version>                                  build only: the packages
+#                                                                                  are a 1-day run artifact
+#   gh workflow run release.yml -f ref=v<version> -f publish=true -f run_id=<id>   publish that build, no rebuild
+# A build is three jobs: build (the gate and the packages, no key), sums (no secret: shows SHA512SUMS on the run's
+# page, to read before approving the release environment), then sign (SHA512SUMS alone, checked to list only this
+# version's release assets, signed with the release key). A publish=true run is the publish job alone (no key).
+# publish=true refuses unless run_id is a successful release.yml run dispatched on this repo's default branch, from a
+# commit on that branch, for the same ref whose tag still names the built commit, downloads its packages and
+# signature, refuses a build whose manifest or signed file names carry another version, verifies SHA512SUMS.sig
+# (ML-DSA-87) against the public key pinned in release.json, that key against the fingerprint the app pins, and
+# every file against SHA512SUMS, then publishes with release notes that name the source commit and the build run,
+# passed through the public scan (a hit keeps the draft).
+# Only the Run workflow button starts it: no push, tag or pull_request trigger, so a fork can never
+# reach the secrets. The signing key (environment "release", default branch only) is read by the
+# sign job alone; the build, sums and publish jobs have no key.
+name: release
+run-name: release ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source release tag (v<version>, on the source default branch)'
+        type: string
+        required: true
+      publish:
+        description: 'Publish the release of a finished build (needs run_id), instead of building'
+        type: boolean
+        default: false
+      run_id:
+        description: 'publish=true: the id of the successful release.yml run (publish=false) for this ref'
+        type: string
+        default: ''
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  D3SKMATE_NO_UPDATE_CHECK: '1'
+
+jobs:
+  # The gate and the packages, with no signing key: release.sh signs them with a throwaway ML-DSA-87 pair made here,
+  # dropped with its signature; the sign job signs SHA512SUMS with the release key.
+  build:
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      # The source's default branch with every branch and tag: the tag is checked against it below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      # Only a release tag (v and a semantic version) whose commit is on the source's default branch is built: no
+      # branch, bare commit or tag of an unmerged branch reaches the gate. The commit is passed to the sign and
+      # publish jobs.
+      - name: The release tag
+        id: tag
+        working-directory: source
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          [[ "$REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "ref $REF is not a release tag: v and a semantic version (v1.2.3)" >&2; exit 1; }
+          tip="$(git rev-parse HEAD)"
+          commit="$(git rev-parse -q --verify "refs/tags/$REF^{commit}")" \
+            || { echo "the source has no tag $REF" >&2; exit 1; }
+          git merge-base --is-ancestor "$commit" "$tip" \
+            || { echo "tag $REF is not on the source default branch" >&2; exit 1; }
+          git checkout -q --detach "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "$commit" > "$RUNNER_TEMP/source-commit"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: source/global.json
+      # Window libraries for the update monitor's tests in the gate; NSIS for the Windows setup.
+      - name: Build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libxi6 libxrandr2 libxcursor1 libxext6 libice6 libsm6 libfontconfig1 libfreetype6 nsis > /dev/null
+      - name: Gate (quiet)
+        working-directory: source
+        run: ./check.sh --quiet
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+      - name: Build the packages
+        working-directory: source
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+          D3SK_UNATTENDED: '1'
+          REF: ${{ inputs.ref }}
+        # The Windows setup only, for now: the macOS and Linux packages come in a later release. A throwaway pair
+        # from the source's helper (the one ./release.sh --throwaway-key uses) is pinned in a copy of release.json
+        # cut to Windows, beside it (relative paths) in an ignored name. The build's output may carry paths and tool
+        # noise: it goes to a file, the log gets ok/FAIL.
+        run: |
+          log="$RUNNER_TEMP/release-build.log" keys="$(mktemp -d)"
+          trap 'rm -rf "$keys"; rm -f "$log" .release-config.ci.json' EXIT
+          rc=0
+          ( ROOT="$PWD" && . scripts/release-env.sh && release_throwaway_key "$keys" \
+            && jq --rawfile pem "$keys/throwaway.pub.pem" '.rids |= map(select(.os == "windows")) | .signing.publicKeyPem = $pem' \
+              release.json > .release-config.ci.json \
+            && D3SKMATE_RELEASE_KEY_FILE="$keys/throwaway.key.pem" ./release.sh --no-check --config .release-config.ci.json ) > "$log" 2>&1 || rc=$?
+          if [ "$rc" = 0 ]; then echo "ok   release build"; else echo "FAIL release build (reproduce locally: ./release.sh --throwaway-key)"; fi
+          [ "$rc" = 0 ] || exit "$rc"
+          tag="$(jq -r .tag dist/release-manifest.json)"
+          [ "$tag" = "$REF" ] || { echo "tag $REF names another version than the build's ($tag)" >&2; exit 1; }
+          # The throwaway signature goes with its key: the published one is the sign job's.
+          rm -f dist/SHA512SUMS.sig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: source/dist/
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sums
+          path: source/dist/SHA512SUMS
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: source-commit
+          path: ${{ runner.temp }}/source-commit
+          retention-days: 1
+          if-no-files-found: error
+
+  # The build decides what is signed: before the release environment is approved, this job shows the SHA512SUMS the
+  # sign job will sign on the run's page. No key, no secret, no checkout: it reads the sums artifact and nothing else.
+  sums:
+    needs: build
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sums
+          path: ${{ runner.temp }}/sums
+      # The sign job's rule (it checks again): at most 16 lines, each 128 lowercase hex digits, two spaces and a file
+      # name d3skmate-<version>-..., no folder. The version is the dispatched tag's.
+      - name: Show SHA512SUMS
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          [[ "$REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "ref $REF is not a release tag: v and a semantic version (v1.2.3)" >&2; exit 1; }
+          version="${REF#v}"
+          refuse() { echo "SHA512SUMS is not a list of at most 16 release assets of $version ($1)" >&2; exit 1; }
+          lines=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            lines=$((lines + 1))
+            [ "$lines" -le 16 ] || refuse "more than 16 lines"
+            [[ "$line" =~ ^[0-9a-f]{128}\ \ (d3skmate-[0-9A-Za-z._+-]+)$ && "${BASH_REMATCH[1]}" == "d3skmate-${version}-"?* ]] \
+              || refuse "line $lines"
+          done < "$RUNNER_TEMP/sums/SHA512SUMS"
+          [ "$lines" -gt 0 ] || refuse "no line"
+          echo "ok   SHA512SUMS: $lines release assets of $version"
+          {
+            echo "### SHA512SUMS of $REF"
+            echo
+            echo "Read these lines before you approve the release environment, since the sign job signs exactly this list."
+            echo
+            echo '```text'
+            awk 1 "$RUNNER_TEMP/sums/SHA512SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job that reads the signing key (environment "release", default branch only). It holds SHA512SUMS and
+  # the pinned tools (no project is checked out, built or restored), signs, checks the signature against the pinned
+  # key and uploads SHA512SUMS.sig alone.
+  sign:
+    needs: [build, sums]
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    timeout-minutes: 15
+    steps:
+      # The tool manifest, the NuGet sources and the release scripts only. The sparse checkout is in cone mode (the
+      # default; never turn it off): the top-level files come with the folders listed, so release.json (the pinned key),
+      # global.json, nuget.config and Directory.Build.props (the version) are there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ needs.build.outputs.commit }}
+          path: source
+          sparse-checkout: |
+            .config
+            scripts
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: source/global.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sums
+          path: ${{ runner.temp }}/sums
+      # The key signs only a list of this version's release assets, never other text a build wrote: at most 16 lines, each
+      # 128 lowercase hex digits, two spaces and a file name d3skmate-<version>-..., no folder. The version is the one
+      # release.json reads, from Directory.Build.props of the commit the build checked.
+      - name: Check SHA512SUMS
+        run: |
+          version="$(tr -d '\r' < source/Directory.Build.props | sed -n 's:^ *<Version>\([^<]*\)</Version> *$:\1:p' | head -n 1)"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "the source names no release version (Directory.Build.props)" >&2; exit 1; }
+          refuse() { echo "SHA512SUMS is not a list of at most 16 release assets of $version ($1)" >&2; exit 1; }
+          lines=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            lines=$((lines + 1))
+            [ "$lines" -le 16 ] || refuse "more than 16 lines"
+            [[ "$line" =~ ^[0-9a-f]{128}\ \ (d3skmate-[0-9A-Za-z._+-]+)$ && "${BASH_REMATCH[1]}" == "d3skmate-${version}-"?* ]] \
+              || refuse "line $lines"
+          done < "$RUNNER_TEMP/sums/SHA512SUMS"
+          [ "$lines" -gt 0 ] || refuse "no line"
+          echo "ok   SHA512SUMS: $lines release assets of $version"
+      # The key's value reaches this step alone, which only writes it to an owner-only file; the next steps get its path.
+      - name: Write the signing key
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the release environment has no RELEASE_SIGNING_KEY secret" >&2; exit 1; }
+          (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/release-signing-key.pem")
+      # The script restores the pinned tools (dotnet tool restore) and prints one ok line.
+      - name: Sign SHA512SUMS
+        working-directory: source
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+        run: |
+          bash scripts/verify-release.sh --fingerprint 599641428aa99540b4fb57a05ac6128a7443a02b6fa45ac03513188ca9388b423a9fda629b0214924a223b10218fd63ca3150b54d3e74cc9c0b54e9c18b6c3c3 --sign "$RUNNER_TEMP/release-signing-key.pem" "$RUNNER_TEMP/sums/SHA512SUMS"
+      # Whatever failed above, the key file is gone before anything is uploaded.
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-signing-key.pem"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signature
+          path: ${{ runner.temp }}/sums/SHA512SUMS.sig
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: ${{ inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 20
+    steps:
+      # The build run is a dispatch of this workflow on this repo's default branch (the only place the release environment
+      # signs), for this ref: a run from another branch or trigger could carry an older signed release under a new tag.
+      # The path is the workflow file, with or without the default branch's ref after it; every field is matched whole.
+      # The compare API needs no permission beyond the job's contents: read (write includes it).
+      - name: Require a successful build of this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          RUN_ID: ${{ inputs.run_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [ -n "$RUN_ID" ] || { echo "publish=true needs run_id: a successful release.yml run (publish=false) for this ref" >&2; exit 1; }
+          case "$RUN_ID" in *[!0-9]*) echo "run_id must be a run number" >&2; exit 1 ;; esac
+          [[ "$REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+            || { echo "ref $REF is not a release tag: v and a semantic version (v1.2.3)" >&2; exit 1; }
+          info="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" \
+            --jq '[.conclusion, .path, .display_title, .head_branch, .event] | join("|")')" \
+            || { echo "run_id ${RUN_ID} is not a run of this repository" >&2; exit 1; }
+          workflow=".github/workflows/release.yml"
+          case "$info" in
+            "success|${workflow}|release ${REF}|${DEFAULT_BRANCH}|workflow_dispatch") ;;
+            "success|${workflow}@refs/heads/${DEFAULT_BRANCH}|release ${REF}|${DEFAULT_BRANCH}|workflow_dispatch") ;;
+            *) echo "run_id ${RUN_ID} is not a successful release.yml run dispatched on ${DEFAULT_BRANCH} for ref ${REF}" >&2; exit 1 ;;
+          esac
+          # A tag named like the default branch gives the same head_branch: the commit the run was dispatched on must
+          # be on the default branch itself (the branch is that commit, or ahead of it).
+          sha="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.head_sha')" || sha=""
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "run_id ${RUN_ID} names no commit it was dispatched on" >&2; exit 1; }
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${sha}...${DEFAULT_BRANCH}" --jq '.status')" || status=""
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "run_id ${RUN_ID} was dispatched on commit ${sha}, which is not on ${DEFAULT_BRANCH}" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: public
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: refs/tags/${{ inputs.ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: source/global.json
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          REF: ${{ inputs.ref }}
+        run: |
+          # The packages, then the sign job's SHA512SUMS.sig in place of the throwaway one the build dropped.
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n packages -D source/dist > /dev/null 2>&1 \
+            && gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n signature -D "$RUNNER_TEMP/signature" > /dev/null 2>&1 \
+            || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+          mv -f "$RUNNER_TEMP/signature/SHA512SUMS.sig" source/dist/SHA512SUMS.sig
+          # The tag still names the commit the build checked and built (a moved tag is refused).
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n source-commit -D "$RUNNER_TEMP/source-commit" > /dev/null 2>&1 \
+            || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+          [ "$(git -C source rev-parse HEAD)" = "$(cat "$RUNNER_TEMP/source-commit/source-commit")" ] \
+            || { echo "tag ${REF} no longer names the commit that run ${RUN_ID} built" >&2; exit 1; }
+          # The build is of this ref: the manifest names its tag and version, and every file the signed SHA512SUMS lists
+          # carries that version, so an older signed release is never published under a new tag. The build's own text
+          # stays out of the log.
+          version="${REF#v}"
+          manifest="$(jq -r '[.tag, .version] | map(tostring) | join("|")' source/dist/release-manifest.json 2> /dev/null | tr -d '\r')" \
+            || manifest=""
+          [ "$manifest" = "${REF}|${version}" ] \
+            || { echo "the release-manifest.json of run ${RUN_ID} is not a build of ${REF}" >&2; exit 1; }
+          names=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            [[ "$line" =~ ^[0-9a-f]{128}\ \ (d3skmate-[0-9A-Za-z._+-]+)$ && "${BASH_REMATCH[1]}" == "d3skmate-${version}-"?* ]] \
+              || { echo "the SHA512SUMS of run ${RUN_ID} is not a build of ${REF}: a line names another file" >&2; exit 1; }
+            names=$((names + 1))
+          done < source/dist/SHA512SUMS
+          [ "$names" -gt 0 ] || { echo "the SHA512SUMS of run ${RUN_ID} is not a build of ${REF}: it lists no file" >&2; exit 1; }
+      # SHA512SUMS.sig against the public key pinned in the source's release.json (ML-DSA-87, with the source's
+      # pinned tools: the runner's own have no ML-DSA), then every file against SHA512SUMS; any failure stops the job.
+      - name: Verify the checksums and their signature
+        working-directory: source
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+        run: bash scripts/verify-release.sh --fingerprint 599641428aa99540b4fb57a05ac6128a7443a02b6fa45ac03513188ca9388b423a9fda629b0214924a223b10218fd63ca3150b54d3e74cc9c0b54e9c18b6c3c3 dist
+      - name: Terms of the public scan
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          (umask 077; printf '%s\n' "$SOURCE_REPO" > "$RUNNER_TEMP/public-scan-terms.txt")
+      - name: Publish the release
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          REF: ${{ inputs.ref }}
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+        # The notes file path is appended to the notes check: a wrapper adds the build run's link under the
+        # release tool's "Source commit:" line, runs the public scan (generic rules plus the source repo name)
+        # with its output sent to a file (mode 600, removed after), and on a pass puts those notes on the draft.
+        # The release tool captures the check's output and shows the wrapper's ok/FAIL line only with
+        # --verbose; on a hit it reports the refused notes check with its exit code and stops the
+        # publish, leaving the draft.
+        run: |
+          cat > "$RUNNER_TEMP/notes-scan.sh" <<'WRAP'
+          #!/bin/sh
+          umask 077
+          out="$RUNNER_TEMP/notes-scan.out"
+          echo "Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" >> "$1"
+          rc=0
+          python3 "$GITHUB_WORKSPACE/public/.github/scan_release.py" --terms "$RUNNER_TEMP/public-scan-terms.txt" "$1" > "$out" 2>&1 || rc=$?
+          rm -f "$out"
+          if [ "$rc" = 0 ]; then echo "ok   notes scan"; else echo "FAIL notes scan (exit $rc; run the scan on the notes locally)"; exit "$rc"; fi
+          gh release edit "$REF" --repo "$GITHUB_REPOSITORY" --notes-file "$1" > /dev/null
+          WRAP
+          chmod +x "$RUNNER_TEMP/notes-scan.sh"
+          bash scripts/github-release.sh --notes-check "sh $RUNNER_TEMP/notes-scan.sh"
